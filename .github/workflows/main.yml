@@ -1,81 +1,156 @@
-
-name: VYBE Ultimate Android APK
+name: VYBE Build Signed APK
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  validate-and-build:
     runs-on: ubuntu-latest
-
+    defaults:
+      run:
+        working-directory: work/project-src
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - name: Extract project ZIP
+        working-directory: .
+        run: |
+          shopt -s nullglob
+          zips=(VYBE_ALPHA_FINAL*.zip)
+          [ ${#zips[@]} -eq 1 ] || { echo "::error::Keep exactly one VYBE_ALPHA_FINAL*.zip in the repository (found ${#zips[@]})"; exit 1; }
+          unzip -q "${zips[0]}" -d work
+          test -f work/project-src/scripts/prepare_signing.sh || { echo "::error::This ZIP is an old version"; exit 1; }
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - name: Check signing secrets and restore keystore
+        if: github.event_name != 'pull_request'
+        env:
+          VYBE_KEYSTORE_BASE64: ${{ secrets.VYBE_KEYSTORE_BASE64 }}
+          VYBE_KEYSTORE_PASSWORD: ${{ secrets.VYBE_KEYSTORE_PASSWORD }}
+          VYBE_KEY_ALIAS: ${{ secrets.VYBE_KEY_ALIAS }}
+          VYBE_KEY_PASSWORD: ${{ secrets.VYBE_KEY_PASSWORD }}
+          VYBE_KEYSTORE_PATH: ${{ runner.temp }}/vybe-release.p12
+        run: bash scripts/prepare_signing.sh
+
+      - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.50.x'
           cache: true
 
-      - name: Locate Flutter Project
-        shell: bash
-        run: |
-          set -e
-          if [ -f pubspec.yaml ]; then
-            echo "PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-          else
-            ZIP=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
-            if [ -z "$ZIP" ]; then
-              echo "Flutter project ZIP not found"
-              exit 1
-            fi
-            mkdir -p project-src
-            unzip -q "$ZIP" -d project-src
-            PUBSPEC=$(find project-src -name pubspec.yaml | head -n 1)
-            if [ -z "$PUBSPEC" ]; then
-              echo "pubspec.yaml not found inside ZIP"
-              exit 1
-            fi
-            echo "PROJECT_DIR=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
-          fi
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
 
-      - name: Verify Flutter Project
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          test -f pubspec.yaml
-          test -f lib/main.dart
+      - name: Generate (if missing) and verify Gradle wrapper
+        run: bash scripts/ensure_gradle_wrapper.sh
 
-      - name: Install Dependencies
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Static project checks
+        run: |
+          python3 scripts/check_build_paths.py
+          python3 phase15_completion/scripts/phase15_audit.py
+          python3 phase22_final_integration/scripts/final_preflight.py
+          python3 phase11_qa_performance/scripts/static_project_check.py
+
+      - name: Resolve Flutter packages
         run: flutter pub get
 
-      - name: Analyze Flutter Code
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter analyze --no-pub
+      - name: Verify Gradle runs and all build scripts configure
+        run: |
+          flutter build apk --config-only
+          cd android
+          ./gradlew --version
+          ./gradlew help --no-daemon
 
-      - name: Build Release APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter build apk --release
+      - name: Analyze Dart and Flutter code
+        run: flutter analyze --no-fatal-infos
 
-      - name: Upload APK
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Build signed release APK
+        if: github.event_name != 'pull_request'
+        env:
+          VYBE_KEYSTORE_PATH: ${{ runner.temp }}/vybe-release.p12
+          VYBE_KEYSTORE_PASSWORD: ${{ secrets.VYBE_KEYSTORE_PASSWORD }}
+          VYBE_KEY_ALIAS: ${{ secrets.VYBE_KEY_ALIAS }}
+          VYBE_KEY_PASSWORD: ${{ secrets.VYBE_KEY_PASSWORD }}
+        run: flutter build apk --release --build-number=$((100 + GITHUB_RUN_NUMBER))
+
+      - name: Verify APK integrity and signature
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk ../dist/vybe-release.apk
+          bash scripts/verify_apk.sh ../dist/vybe-release.apk
+          (cd ../dist && sha256sum vybe-release.apk | tee vybe-release.apk.sha256)
+          cp pubspec.lock ../dist/
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/vybe-release.p12"
+
+      - name: Upload verified candidate for install test
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: VYBE-ULTIMATE-APK
-          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
-          retention-days: 14
+          name: vybe-candidate
+          path: work/dist/
           if-no-files-found: error
+          retention-days: 3
+
+  install-test:
+    needs: validate-and-build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        api-level: [24, 34]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vybe-candidate
+          path: dist
+      - name: Check SHA-256 after download
+        run: cd dist && sha256sum -c vybe-release.apk.sha256
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install and launch on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86_64
+          script: |
+            adb install dist/vybe-release.apk
+            adb shell am start -W -n Vybe67.vybe/com.vybe.ultimate.MainActivity
+            sleep 15
+            adb shell pidof Vybe67.vybe
+
+  publish-apk:
+    needs: install-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vybe-candidate
+          path: dist
+      - run: cd dist && sha256sum -c vybe-release.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vybe-android-release-apk
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
           
